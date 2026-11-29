@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use interprocess::local_socket::{
-    tokio::{prelude::*, Listener, Stream},
     ListenerOptions,
+    tokio::{Listener, Stream, prelude::*},
 };
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 use tracing::{debug, error, info, warn};
 
 use std::sync::Arc;
@@ -63,56 +63,62 @@ pub async fn run() -> Result<()> {
 }
 
 async fn main_loop(
-    stdin: &mut io::Stdin,
-    stdout: Arc<Mutex<io::Stdout>>,
+    stdin: &mut (impl io::AsyncRead + Unpin),
+    stdout: Arc<Mutex<impl io::AsyncWrite + Unpin + Send + 'static>>,
     listener: Listener,
     router: Arc<Mutex<Router>>,
 ) -> Result<()> {
-    loop {
-        tokio::select! {
-            // Branch 1: Message from browser via stdin (Native Messaging)
-            msg = native_messaging::read_message(stdin) => {
-                match msg {
-                    Ok(Some(HostMessage::Response(resp))) => {
-                        debug!(id = %resp.id, "response from extension");
-                        router.lock().await.deliver(resp);
-                    }
-                    Ok(Some(other)) => {
-                        warn!("unexpected message from browser: {:?}", other);
-                    }
-                    Ok(None) => {
-                        info!("browser closed stdin, exiting");
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        error!("error reading from browser: {e:#}");
-                        return Err(e);
-                    }
+    // read_exact is not cancellation-safe. Keep the stdin loop alive while accepting
+    // IPC clients, including clients that connect halfway through a browser frame.
+    let browser_frames = async {
+        loop {
+            match native_messaging::read_message(stdin).await {
+                Ok(Some(HostMessage::Response(resp))) => {
+                    debug!(id = %resp.id, "response from extension");
+                    router.lock().await.deliver(resp);
+                }
+                Ok(Some(other)) => {
+                    warn!("unexpected message from browser: {:?}", other);
+                }
+                Ok(None) => {
+                    info!("browser closed stdin, exiting");
+                    return Ok(());
+                }
+                Err(e) => {
+                    error!("error reading from browser: {e:#}");
+                    return Err(e);
                 }
             }
-
-            // Branch 2: New CLI client connection on IPC socket
-            accept = listener.accept() => {
-                let stream = accept.context("failed to accept CLI connection")?;
-                debug!("new CLI client connected");
-                let router = router.clone();
-                let stdout = stdout.clone();
-
-                // Handle each CLI client in a spawned task
-                tokio::spawn(async move {
-                    if let Err(e) = handle_cli_client(stream, router, stdout).await {
-                        warn!("CLI client error: {e:#}");
-                    }
-                });
-            }
         }
+    };
+    let clients = async {
+        loop {
+            let stream = listener
+                .accept()
+                .await
+                .context("failed to accept CLI connection")?;
+            debug!("new CLI client connected");
+            let router = router.clone();
+            let stdout = stdout.clone();
+
+            // Handle each CLI client in a spawned task
+            tokio::spawn(async move {
+                if let Err(e) = handle_cli_client(stream, router, stdout).await {
+                    warn!("CLI client error: {e:#}");
+                }
+            });
+        }
+    };
+    tokio::select! {
+        result = browser_frames => result,
+        result = clients => result,
     }
 }
 
 async fn handle_cli_client(
     stream: Stream,
     router: Arc<Mutex<Router>>,
-    stdout: Arc<Mutex<io::Stdout>>,
+    stdout: Arc<Mutex<impl io::AsyncWrite + Unpin>>,
 ) -> Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let mut writer = writer;
@@ -184,6 +190,63 @@ async fn handle_cli_client(
     writer.flush().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    #[tokio::test]
+    async fn ipc_requests_can_arrive_during_a_native_response_frame() {
+        let id = uuid::Uuid::new_v4();
+        #[cfg(windows)]
+        let ipc_name = format!("ptd-test-{id}");
+        #[cfg(unix)]
+        let ipc_name = format!("/tmp/ptd-test-{id}.sock");
+        let listener = ListenerOptions::new()
+            .name(create_ipc_name(&ipc_name).unwrap())
+            .create_tokio()
+            .unwrap();
+        // A small buffer means write_all(prefix) completes only after the reader has
+        // consumed bytes. This deterministically overlaps a new IPC client with read_exact.
+        let (mut browser_input, mut host_input) = io::duplex(1);
+        let (mut browser_output, host_output) = io::duplex(4096);
+        let task = tokio::spawn(async move {
+            main_loop(
+                &mut host_input,
+                Arc::new(Mutex::new(host_output)),
+                listener,
+                Arc::new(Mutex::new(Router::new())),
+            )
+            .await
+            .unwrap();
+        });
+        timeout(Duration::from_secs(5), async {
+            let mut first = BufReader::new(Stream::connect(create_ipc_name(&ipc_name).unwrap()).await.unwrap());
+            first.write_all(b"{\"type\":\"request\",\"id\":\"req1\",\"method\":\"webCatalog\",\"params\":null}\n").await.unwrap();
+            let frame = native_messaging::read_message(&mut browser_output).await.unwrap().unwrap();
+            assert!(matches!(frame, HostMessage::Request(r) if r.method == "webCatalog"));
+            let mut reply = Vec::new();
+            native_messaging::write_message(&mut reply, &HostMessage::Response(
+                ResponseMessage::success("req1".into(), serde_json::json!([]))
+            )).await.unwrap();
+            browser_input.write_all(&reply[..6]).await.unwrap();
+            let mut second = BufReader::new(Stream::connect(create_ipc_name(&ipc_name).unwrap()).await.unwrap());
+            second.write_all(b"{\"type\":\"request\",\"id\":\"req2\",\"method\":\"getAllCookies\",\"params\":null}\n").await.unwrap();
+            let mut denied = String::new();
+            second.read_line(&mut denied).await.unwrap();
+            assert!(denied.contains("METHOD_NOT_ALLOWED"));
+            browser_input.write_all(&reply[6..]).await.unwrap();
+            let mut result = String::new();
+            first.read_line(&mut result).await.unwrap();
+            let response = serde_json::from_str::<HostMessage>(&result).unwrap();
+            assert!(matches!(response, HostMessage::Response(r) if r.id == "req1" && r.result == Some(serde_json::json!([]))));
+            browser_input.shutdown().await.unwrap();
+            task.await.unwrap();
+            assert_eq!(browser_output.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        }).await.expect("complete frames must survive concurrent clients");
+    }
 }
 
 /// Create a platform-appropriate IPC name.

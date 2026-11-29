@@ -35,10 +35,22 @@ pub fn publish(hello: &HelloMessage) -> Result<()> {
     let registry_path = paths::instance_registry_path(&hello.instance_id);
 
     // Ensure directories exist
-    std::fs::create_dir_all(paths::instances_dir())
-        .context("failed to create instances directory")?;
-    std::fs::create_dir_all(paths::logs_dir())
-        .context("failed to create logs directory")?;
+    let directory = paths::instances_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .context("failed to create private instances directory")?;
+        // Upgrade the permissions of directories created by older host versions.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .context("failed to restrict access to the instances directory")?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&directory).context("failed to create instances directory")?;
+    std::fs::create_dir_all(paths::logs_dir()).context("failed to create logs directory")?;
 
     // Check for existing live daemon
     if is_ipc_alive(&ipc_name) {
@@ -71,10 +83,8 @@ pub fn publish(hello: &HelloMessage) -> Result<()> {
         last_seen_at: now,
     };
 
-    let json = serde_json::to_string_pretty(&registry)
-        .context("failed to serialize registry")?;
-    std::fs::write(&registry_path, json)
-        .context("failed to write registry file")?;
+    let json = serde_json::to_string_pretty(&registry).context("failed to serialize registry")?;
+    std::fs::write(&registry_path, json).context("failed to write registry file")?;
 
     Ok(())
 }

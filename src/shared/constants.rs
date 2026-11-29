@@ -18,6 +18,13 @@ pub const HELLO_TIMEOUT_SECS: u64 = 5;
 
 /// Methods the extension bridge will accept from the CLI.
 pub const ALLOWED_METHODS: &[&str] = &[
+    // Restricted operations implemented by the dedicated Web bridge extension.
+    "webCatalog",
+    "webSites",
+    "webSaveSite",
+    "webImportCookies",
+    "webCloudConfig",
+    "webCloudSync",
     // Site config
     "getSiteList",
     "getSiteUserConfig",
